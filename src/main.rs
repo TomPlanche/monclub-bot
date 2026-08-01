@@ -55,6 +55,15 @@ enum Command {
         /// Second session ID
         session_id_b: Option<String>,
     },
+    /// Export upcoming bookings to an iCalendar (.ics) file
+    Export {
+        /// Where to write the file (defaults to monclub-sessions.ics)
+        output: Option<String>,
+        /// Comma-separated labels from users.json to export for (e.g. "me,tom").
+        /// Without it, you are prompted when extra users are configured.
+        #[arg(long = "for", value_name = "LABELS")]
+        book_for: Option<String>,
+    },
 }
 
 fn main() {
@@ -85,6 +94,7 @@ fn main() {
                 session_id_a,
                 session_id_b,
             } => client.run_compare(session_id_a, session_id_b),
+            Command::Export { output, book_for } => client.run_export(output, book_for.as_deref()),
         })
     } else {
         client.run()

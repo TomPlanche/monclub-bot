@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Local, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, Utc};
 use inquire::tabular::{ColumnAlignment, ColumnConfig};
 use inquire::{Confirm, MultiSelect, Select, Text};
 use reqwest::blocking::Client;
@@ -15,6 +15,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::config::{Account, Config, same_identity};
+use crate::ical::{self, CalendarEvent};
 
 #[derive(Debug, Deserialize)]
 struct AuthResponse {
@@ -107,18 +108,68 @@ pub struct BookingSession {
     pub name: Option<String>,
     pub date: Option<String>,
     pub time: Option<String>,
+    #[serde(rename = "endTime")]
+    pub end_time: Option<String>,
     // The `/bookings/user` endpoint always returns an empty `yesParticipants`;
     // the real participant list comes through `attendees` instead.
     #[serde(default)]
     pub attendees: Vec<SessionAttendee>,
     #[serde(rename = "totalQuantityFree")]
     pub total_capacity: Option<u32>,
+    pub coachs: Option<Vec<SessionCoach>>,
+    // Unlike `/sessions/withuser`, this endpoint leaves `place` unpopulated (an
+    // id, or null) and carries the venue in these flat fields instead.
+    pub address: Option<String>,
+    #[serde(rename = "zipCode")]
+    pub zip_code: Option<String>,
+    pub city: Option<String>,
 }
 
 impl BookingSession {
+    /// Names of the active (non-deleted) participants. Cancelled attendees stay
+    /// in the payload with `deleted: true` and must not be listed.
+    fn participant_names(&self) -> Vec<&str> {
+        self.attendees
+            .iter()
+            .filter(|a| !a.deleted)
+            .filter_map(|a| a.full_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
     /// Number of active (non-deleted) participants for this booking's session.
     fn participant_count(&self) -> usize {
         self.attendees.iter().filter(|a| !a.deleted).count()
+    }
+
+    /// Names of the session's coaches. The API pads the list with blank entries,
+    /// which are dropped.
+    fn coach_names(&self) -> Vec<&str> {
+        self.coachs
+            .iter()
+            .flatten()
+            .filter_map(|c| c.full_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The venue as one line, for a calendar entry's `LOCATION`. `None` when the
+    /// booking carries no address at all.
+    fn location(&self) -> Option<String> {
+        let parts: Vec<&str> = [
+            self.address.as_deref(),
+            self.zip_code.as_deref(),
+            self.city.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+
+        (!parts.is_empty()).then(|| parts.join(", "))
     }
 
     /// See [`Session::sort_key`].
@@ -138,6 +189,103 @@ pub struct Booking {
     #[serde(rename = "sessionId")]
     pub session_id: String,
     pub session: Vec<BookingSession>,
+}
+
+impl Booking {
+    /// This booking as a calendar event, or `None` when the session's start
+    /// instant can't be read — without it there is nothing to put on a calendar.
+    ///
+    /// `label` is the account the booking belongs to. It is only passed when one
+    /// file holds several accounts' bookings, where it both prefixes the summary
+    /// and keeps the UIDs distinct: two people booked on the same session would
+    /// otherwise produce two events with the same UID, and a calendar app would
+    /// keep just one of them.
+    pub fn to_calendar_event(&self, label: Option<&str>) -> Option<CalendarEvent> {
+        let session = self.session.first()?;
+        let start = session.date.as_deref().and_then(parse_start_instant)?;
+        let end =
+            start + ical::session_duration(session.time.as_deref(), session.end_time.as_deref());
+
+        let name = session.name.as_deref().unwrap_or("MonClub session");
+        let (uid, summary) = match label {
+            Some(label) => (
+                format!("{}-{}@monclub-bot", self.session_id, uid_slug(label)),
+                format!("[{label}] {name}"),
+            ),
+            None => (format!("{}@monclub-bot", self.session_id), name.to_string()),
+        };
+
+        Some(CalendarEvent {
+            uid,
+            start,
+            end,
+            summary,
+            location: session.location(),
+            description: Some(self.description_lines(session).join("\n")),
+        })
+    }
+
+    /// The body of the calendar entry: who is coaching, who else is going, and
+    /// the session id to trace the entry back to the API.
+    ///
+    /// Everything here comes from the booking listing itself, so exporting stays
+    /// one request rather than one per session.
+    fn description_lines(&self, session: &BookingSession) -> Vec<String> {
+        let mut lines = Vec::new();
+
+        if let Some(capacity) = session.total_capacity {
+            lines.push(format!("{}/{capacity} booked", session.participant_count()));
+        }
+
+        let coaches = session.coach_names();
+        if !coaches.is_empty() {
+            let label = if coaches.len() > 1 {
+                "Coaches"
+            } else {
+                "Coach"
+            };
+            lines.push(format!("{label}: {}", coaches.join(", ")));
+        }
+
+        let participants = session.participant_names();
+        if !participants.is_empty() {
+            lines.push(String::new());
+            lines.push("Participants:".to_string());
+            lines.extend(
+                participants
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| format!("{}. {name}", i + 1)),
+            );
+        }
+
+        lines.push(String::new());
+        lines.push(format!("Session id: {}", self.session_id));
+
+        lines
+    }
+}
+
+/// Parse a session's `date` field, the start instant as an RFC 3339 UTC
+/// timestamp (e.g. `2026-04-04T15:00:00.000Z`).
+fn parse_start_instant(date: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(date)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Reduce an account label to characters that are safe inside a calendar UID.
+fn uid_slug(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +461,7 @@ enum Action {
     ManageBookings,
     PreviousSessions,
     Compare,
+    Export,
 }
 
 impl fmt::Display for Action {
@@ -323,6 +472,7 @@ impl fmt::Display for Action {
             Action::ManageBookings => write!(f, "View / manage bookings"),
             Action::PreviousSessions => write!(f, "See previous sessions"),
             Action::Compare => write!(f, "Compare participants between two sessions"),
+            Action::Export => write!(f, "Export next sessions to a calendar file"),
         }
     }
 }
@@ -729,6 +879,20 @@ impl MonClubClient {
 
     pub fn list_previous_bookings(&self) -> Result<Vec<Booking>> {
         self.fetch_bookings("beforeToday")
+    }
+
+    /// This account's upcoming bookings as calendar events.
+    ///
+    /// `label` names the account in the summary and UID; pass it only when the
+    /// events are merged with another account's (see
+    /// [`Booking::to_calendar_event`]). Bookings whose start instant can't be
+    /// read are skipped rather than failing the whole export.
+    pub fn booking_events(&self, label: Option<&str>) -> Result<Vec<CalendarEvent>> {
+        Ok(self
+            .list_bookings()?
+            .iter()
+            .filter_map(|booking| booking.to_calendar_event(label))
+            .collect())
     }
 
     /// Sessions available to book: the full listing minus the ones the user has
@@ -1201,6 +1365,59 @@ impl MonClubClient {
         Ok(())
     }
 
+    /// Gather every target account's upcoming bookings as calendar events,
+    /// reusing this (already authenticated) client for its own account.
+    ///
+    /// Follows [`book_for_all`](Self::book_for_all): one account's failure is
+    /// reported and the rest still export, rather than losing the whole file.
+    fn export_events(&self, targets: &[Account]) -> Vec<CalendarEvent> {
+        // The label only earns its place in the summary when the file mixes
+        // several people's sessions.
+        let multi = targets.len() > 1;
+        let mut events = Vec::new();
+
+        for account in targets {
+            let label = multi.then_some(account.label.as_str());
+
+            let result = if same_identity(account, &self.account) {
+                self.booking_events(label)
+            } else {
+                match self.authed_client_for(account) {
+                    Ok(client) => client.booking_events(label),
+                    Err(e) => Err(anyhow!("authentication failed: {e}")),
+                }
+            };
+
+            match result {
+                Ok(mut account_events) => events.append(&mut account_events),
+                Err(e) => eprintln!("{}: {e}", account.label),
+            }
+        }
+
+        events
+    }
+
+    /// Write upcoming bookings to `output` as an iCalendar (`.ics`) file, ready
+    /// to import into a calendar app.
+    pub fn run_export(&self, output: Option<String>, for_arg: Option<&str>) -> Result<()> {
+        let targets = self.resolve_targets(for_arg, "Export whose sessions?")?;
+        let path = output.unwrap_or_else(|| ical::DEFAULT_FILE_NAME.to_string());
+
+        let events = self.export_events(&targets);
+
+        if events.is_empty() {
+            println!("No upcoming bookings to export.");
+            return Ok(());
+        }
+
+        let calendar = ical::build_calendar(ical::CALENDAR_NAME, &events, Utc::now());
+        std::fs::write(&path, calendar)
+            .map_err(|e| anyhow!("Failed to write calendar file '{path}': {e}"))?;
+
+        println!("Exported {} session(s) to {path}.", events.len());
+        Ok(())
+    }
+
     pub fn compare_sessions(
         &self,
         session_id_a: &str,
@@ -1303,6 +1520,7 @@ impl MonClubClient {
                 Action::ManageBookings,
                 Action::PreviousSessions,
                 Action::Compare,
+                Action::Export,
             ],
         )
         .prompt()?;
@@ -1313,6 +1531,12 @@ impl MonClubClient {
             Action::ManageBookings => self.run_manage_bookings(None),
             Action::PreviousSessions => self.run_previous_sessions(),
             Action::Compare => self.run_compare(None, None),
+            Action::Export => {
+                let path = Text::new("Write the calendar file to:")
+                    .with_default(ical::DEFAULT_FILE_NAME)
+                    .prompt()?;
+                self.run_export(Some(path), None)
+            }
         }
     }
 }
@@ -1565,16 +1789,229 @@ mod tests {
             id: "b1".to_string(),
             session_id: "s1".to_string(),
             session: vec![BookingSession {
-                name: Some("beach".to_string()),
-                date: Some("2026-07-23T00:00:00.000Z".to_string()),
-                time: Some("19H30".to_string()),
                 attendees: vec![attendee(false), attendee(true), attendee(false)],
                 total_capacity: Some(24),
+                ..booking_session()
             }],
         };
         assert_eq!(
             booking.to_string(),
             "beach | 2026-07-23 | 19H30 | 2/24 booked"
+        );
+    }
+
+    /// A booked session as `/bookings/user` returns it: the start instant in
+    /// UTC, wall-clock start/end, and a flat address.
+    fn booking_session() -> BookingSession {
+        BookingSession {
+            name: Some("beach".to_string()),
+            date: Some("2026-07-23T00:00:00.000Z".to_string()),
+            time: Some("19H30".to_string()),
+            end_time: Some("21H00".to_string()),
+            attendees: vec![],
+            total_capacity: Some(24),
+            coachs: None,
+            address: Some("1 rue Lacretelle".to_string()),
+            zip_code: Some("75015".to_string()),
+            city: Some("Paris 15".to_string()),
+        }
+    }
+
+    fn booking_with(session: BookingSession) -> Booking {
+        Booking {
+            id: "b1".to_string(),
+            session_id: "s1".to_string(),
+            session: vec![session],
+        }
+    }
+
+    #[test]
+    fn maps_a_booking_to_a_calendar_event() {
+        let event = booking_with(booking_session())
+            .to_calendar_event(None)
+            .expect("start instant is readable");
+
+        assert_eq!(event.uid, "s1@monclub-bot");
+        assert_eq!(event.summary, "beach");
+        // The start comes from the UTC instant, the end from the wall-clock
+        // length (19H30 -> 21H00 is 90 minutes), so the local offset cancels out.
+        assert_eq!(event.start.to_rfc3339(), "2026-07-23T00:00:00+00:00");
+        assert_eq!(event.end.to_rfc3339(), "2026-07-23T01:30:00+00:00");
+        assert_eq!(
+            event.location.as_deref(),
+            Some("1 rue Lacretelle, 75015, Paris 15")
+        );
+    }
+
+    #[test]
+    fn labels_events_when_a_file_mixes_accounts() {
+        // Without the label two people booked on one session would collide on
+        // the same UID, and a calendar app would keep only one of them.
+        let event = booking_with(booking_session())
+            .to_calendar_event(Some("Tom P"))
+            .expect("start instant is readable");
+
+        assert_eq!(event.uid, "s1-tom-p@monclub-bot");
+        assert_eq!(event.summary, "[Tom P] beach");
+    }
+
+    #[test]
+    fn skips_a_booking_without_a_readable_start() {
+        // No date at all, and a date the API never returns: neither can be placed
+        // on a calendar, so they are dropped rather than exported at epoch.
+        for date in [None, Some("2026-07-23".to_string())] {
+            let session = BookingSession {
+                date,
+                ..booking_session()
+            };
+            assert!(booking_with(session).to_calendar_event(None).is_none());
+        }
+
+        // A booking whose `session` array came back empty has nothing to export.
+        let empty = Booking {
+            id: "b1".to_string(),
+            session_id: "s1".to_string(),
+            session: vec![],
+        };
+        assert!(empty.to_calendar_event(None).is_none());
+    }
+
+    #[test]
+    fn lists_the_coaches_and_participants_in_the_description() {
+        let coach = |name: &str| SessionCoach {
+            full_name: Some(name.to_string()),
+        };
+        let attendee = |name: &str, deleted: bool| SessionAttendee {
+            full_name: Some(name.to_string()),
+            deleted,
+        };
+
+        let session = BookingSession {
+            // The API pads the coach list with blank entries.
+            coachs: Some(vec![coach("Jean Dupont"), coach(""), coach("Marie Curie")]),
+            // A cancelled attendee stays in the payload as `deleted`.
+            attendees: vec![
+                attendee("Alice Martin", false),
+                attendee("Bob Cancelled", true),
+                attendee("Chloe Durand", false),
+            ],
+            ..booking_session()
+        };
+
+        let description = booking_with(session)
+            .to_calendar_event(None)
+            .unwrap()
+            .description
+            .expect("description is always set");
+
+        assert_eq!(
+            description,
+            "2/24 booked\n\
+             Coaches: Jean Dupont, Marie Curie\n\
+             \n\
+             Participants:\n\
+             1. Alice Martin\n\
+             2. Chloe Durand\n\
+             \n\
+             Session id: s1"
+        );
+    }
+
+    #[test]
+    fn reads_the_export_fields_off_a_real_bookings_payload() {
+        // The shape `/bookings/user` actually returns, so the serde renames stay
+        // honest: `place` is a bare id here (the venue lives in the flat
+        // address fields), and the coach list is padded with a blank entry.
+        let payload = json!([{
+            "_id": "booking1",
+            "sessionId": "session1",
+            "session": [{
+                "sessionName": "Cool & Mixte - Dimanche",
+                "date": "2025-12-14T08:00:00.000Z",
+                "time": "09H00",
+                "endTime": "15H00",
+                "place": "deadbeef0000000000000178",
+                "address": "Centre Sportif Micheline Ostermeyer",
+                "zipCode": "75018",
+                "city": "Paris 18",
+                "totalQuantityFree": 21,
+                "coachs": [
+                    {"coachId": "c1", "fullName": "Jean Dupont", "email": "j@x.com", "phone": ""},
+                    {"fullName": "", "email": "", "phone": ""}
+                ],
+                "attendees": [
+                    {"userId": "u1", "memberNumber": 1159, "fullName": "Alice Martin", "deleted": false},
+                    {"userId": "u2", "memberNumber": 248, "fullName": "Bob Cancelled", "deleted": true}
+                ]
+            }]
+        }]);
+
+        let bookings: Vec<Booking> = deserialize_array(payload).expect("payload deserializes");
+        let event = bookings[0]
+            .to_calendar_event(None)
+            .expect("start instant is readable");
+
+        assert_eq!(event.summary, "Cool & Mixte - Dimanche");
+        assert_eq!(
+            event.location.as_deref(),
+            Some("Centre Sportif Micheline Ostermeyer, 75018, Paris 18")
+        );
+        // 09H00 to 15H00 is six hours, whatever the exporting machine's timezone.
+        assert_eq!(event.end - event.start, chrono::TimeDelta::hours(6));
+
+        let description = event.description.unwrap();
+        assert!(description.contains("1/21 booked"));
+        assert!(description.contains("Coach: Jean Dupont"));
+        assert!(description.contains("1. Alice Martin"));
+        assert!(!description.contains("Bob Cancelled"));
+    }
+
+    #[test]
+    fn names_a_single_coach_in_the_singular() {
+        let session = BookingSession {
+            coachs: Some(vec![SessionCoach {
+                full_name: Some("Jean Dupont".to_string()),
+            }]),
+            ..booking_session()
+        };
+
+        let description = booking_with(session)
+            .to_calendar_event(None)
+            .unwrap()
+            .description
+            .unwrap();
+
+        assert!(description.contains("Coach: Jean Dupont"));
+    }
+
+    #[test]
+    fn drops_the_coach_and_participant_sections_when_empty() {
+        // Sessions do come back with no coach and an empty attendees list; the
+        // headings must not be left dangling over nothing.
+        let description = booking_with(booking_session())
+            .to_calendar_event(None)
+            .unwrap()
+            .description
+            .unwrap();
+
+        assert_eq!(description, "0/24 booked\n\nSession id: s1");
+    }
+
+    #[test]
+    fn omits_the_location_when_no_address_is_returned() {
+        // Some bookings come back with blank address fields.
+        let session = BookingSession {
+            address: Some(String::new()),
+            zip_code: None,
+            city: None,
+            ..booking_session()
+        };
+        assert!(
+            booking_with(session)
+                .to_calendar_event(None)
+                .unwrap()
+                .location
+                .is_none()
         );
     }
 

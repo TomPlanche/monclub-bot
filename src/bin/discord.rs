@@ -1,11 +1,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use monclub_bot::client::{
     BookError, Booking, MonClubClient, Session, SessionComparison, SessionDetail, parse_when,
 };
 use monclub_bot::config::{Account, Config, same_identity};
+use monclub_bot::ical::{self, CalendarEvent};
 use monclub_bot::logging;
 use poise::serenity_prelude::{self as serenity, AutocompleteChoice};
 use tracing::info;
@@ -1054,6 +1055,83 @@ async fn cancel(
     Ok(())
 }
 
+/// Export upcoming bookings as a calendar file you can import
+///
+/// Replies with a `.ics` attachment holding one event per upcoming booking,
+/// which any calendar app (Apple Calendar, Google Calendar, Outlook) can import.
+/// With several targets the events are merged into one file, each summary
+/// prefixed with the account it belongs to.
+#[poise::command(slash_command)]
+async fn export(
+    ctx: Context<'_>,
+    #[description = "People to export for (mentions, labels, or @everyone); defaults to you"]
+    users: Option<String>,
+) -> Result<(), Error> {
+    ensure_owner!(ctx);
+
+    ctx.defer().await?;
+
+    let targets = match resolve_targets(&ctx, users.as_deref()) {
+        Ok(t) => t,
+        Err(e) => {
+            ctx.say(e).await?;
+            return Ok(());
+        }
+    };
+
+    // The account label only earns a place in each summary when the file mixes
+    // several people's sessions.
+    let multi = targets.len() > 1;
+    let mut events: Vec<CalendarEvent> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for account in targets {
+        let config = ctx.data().config.clone();
+        let label = account.label.clone();
+        let event_label = multi.then(|| label.clone());
+
+        let result = with_account(config, account, move |c| {
+            c.booking_events(event_label.as_deref())
+        })
+        .await;
+
+        match result {
+            Ok(mut account_events) => events.append(&mut account_events),
+            Err(e) => failed.push(format!("{label} ({e})")),
+        }
+    }
+
+    if events.is_empty() {
+        let mut lines = vec!["No upcoming bookings to export.".to_string()];
+        if !failed.is_empty() {
+            lines.push(format!("Export failed for: {}", failed.join(", ")));
+        }
+        ctx.say(lines.join("\n")).await?;
+        return Ok(());
+    }
+
+    let calendar = ical::build_calendar(ical::CALENDAR_NAME, &events, Utc::now());
+    let attachment =
+        serenity::CreateAttachment::bytes(calendar.into_bytes(), ical::DEFAULT_FILE_NAME);
+
+    let mut lines = vec![format!(
+        "{} upcoming session(s). Import this into your calendar app.",
+        events.len()
+    )];
+    if !failed.is_empty() {
+        lines.push(format!("Export failed for: {}", failed.join(", ")));
+    }
+
+    ctx.send(
+        poise::CreateReply::default()
+            .content(lines.join("\n"))
+            .attachment(attachment),
+    )
+    .await?;
+
+    Ok(())
+}
+
 fn format_comparison(c: &SessionComparison) -> Vec<String> {
     c.display_lines()
         .into_iter()
@@ -1316,6 +1394,7 @@ async fn main() {
                 compare(),
                 notify(),
                 watchbook(),
+                export(),
             ],
             ..Default::default()
         })

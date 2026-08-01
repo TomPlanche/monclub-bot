@@ -94,7 +94,7 @@ It is a JSON array; each entry has its own `email`/`password`/`label` and the `d
 
 Both interfaces use this file:
 
-- **CLI** — `book`, `prebook`, and `manage` (the cancel action) take a `--for <labels>` flag with comma-separated `label`s (e.g. `--for me,tom`). Without the flag, they prompt you to multi-select accounts **only when `users.json` has entries**; a single-account setup keeps its current, promptless behaviour. Each person is booked/cancelled under their own account, with a per-account outcome.
+- **CLI** — `book`, `prebook`, `export`, and `manage` (the cancel action) take a `--for <labels>` flag with comma-separated `label`s (e.g. `--for me,tom`). Without the flag, they prompt you to multi-select accounts **only when `users.json` has entries**; a single-account setup keeps its current, promptless behaviour. Each person is booked/cancelled under their own account, with a per-account outcome.
 - **Discord** — accounts are keyed by `discord_id`; `/book` and `/cancel` take a `users` argument (mentions, raw ids, or labels). See the command table below.
 
 ### Logging
@@ -146,6 +146,20 @@ All session and booking pickers display four columns: name, date, time, and curr
 1. Prompts for two sessions (interactive or by ID; booked sessions are sorted first)
 2. Displays three sets: participants in both, only in the first, only in the second
 
+**Export next sessions to a calendar file**
+1. Chooses whose sessions to export (`--for` or prompt)
+2. Fetches the upcoming bookings and writes them as an iCalendar (`.ics`) file, one event per booking
+
+```bash
+# Writes monclub-sessions.ics in the working directory
+cargo run --release -- export
+
+# Choose the file, and export for several people at once
+cargo run --release -- export ~/Downloads/volley.ics --for me,tom
+```
+
+Each event carries the session name, its start and end, and the venue address; its notes hold the booked/total count, the coaches, and the numbered participants list (cancelled attendees excluded). All of it comes from the bookings listing itself, so the export is a single request whatever the number of sessions. Times are written as UTC instants derived from the API's own timestamps, so they land at the right local time in any calendar app. Sessions the API returns without a readable start are skipped. Each event's UID is stable (derived from the session ID), so re-importing an updated file refreshes the existing entries instead of duplicating them; with several people in one file the UID and summary are prefixed per account.
+
 ### Discord bot
 
 ```
@@ -171,6 +185,7 @@ Slash commands are registered globally on first startup (may take up to an hour 
 | `/cancel <booking> [users]` | Cancel an upcoming booking. The `booking` argument has autocomplete. `users` cancels for other linked people at once (same syntax as `/book`); each person's own booking for that session is looked up and cancelled. |
 | `/prebook <session> <when> [users]` | Schedule a booking to fire at a given time (`HH:MM` or `YYYY-MM-DD HH:MM`), optionally for other linked people. |
 | `/bookings` | List your upcoming bookings. |
+| `/export [users]` | Export upcoming bookings as an iCalendar file, replied as a `monclub-sessions.ics` attachment you can import into Apple Calendar, Google Calendar, or Outlook. Each event carries the session name, start and end, and venue address, with the booked/total count, coaches, and participants list in its notes. `users` exports for other linked people at once (same syntax as `/book`); their events are merged into the single file, each summary prefixed with the account it belongs to. |
 | `/notify <session>` | Get pinged in the channel when a session that isn't bookable yet crosses its booking window (`session start − BOOKING_WINDOW_HOURS`, default 144h). The `session` argument has autocomplete. Alert only — it does not book; you book it yourself in the app. If the session is already bookable it says so immediately. Like `/prebook`, the pending alert is in-memory and lost if the bot restarts. |
 | `/watchbook <session> [users]` | `/notify` + `/book`: watch a session and book it the moment it can actually be booked, then post the outcome in the channel with a ping. `users` books for other linked people at once (same syntax as `/book`). It waits through **both** reasons a session can't be booked yet: (1) the booking window not being open (`session start − BOOKING_WINDOW_HOURS`), retried every `RETRY_INTERVAL` seconds for `RETRY_DURATION` once the window opens, since the API can still answer 409 right at the boundary; and (2) the session being **full**, retried every `WATCH_POLL_INTERVAL` seconds (default 60) until the session starts, so a spot freed by somebody unbooking is claimed automatically. It books by attempting the booking rather than by reading free capacity, so it claims the spot in the same request that detects it. A full session accepts the request but only adds you to its waiting list (`maybeParticipants`) instead of confirming a spot; that is detected and treated as "not booked", so the watch continues rather than falsely reporting success. Rejections that waiting can't fix (`noCredits`, `noMembership`) stop the watch immediately; any other status is treated as "still full" and reported once so an unexpected one stays visible. Unlike `/book` with several targets, this is **not atomic** — each account is watched independently and a failure for one does not roll back the others. Like `/prebook`, the pending watch is in-memory and lost if the bot restarts. |
 
@@ -334,7 +349,7 @@ Returns the authenticated user's bookings.
 | `category` | `ondemand` |
 | `temporality` | `fromToday` for upcoming bookings, `beforeToday` for past bookings |
 
-**Response**: a JSON array of booking objects. Session details are nested inside the `session` array.
+**Response**: a JSON array of booking objects. Session details are nested inside the `session` array. Unlike `/sessions/withuser`, this endpoint does not populate `place` (it is an id or `null`); the venue comes through the flat `address`/`zipCode`/`city` fields. `yesParticipants` always comes back empty here — the real participant list is `attendees`, where cancelled entries are kept with `deleted: true`. The `coachs` list is padded with blank entries. `date` is the start instant in UTC, while `time`/`endTime` are local wall-clock strings — the calendar export takes the start from `date` and the length from the difference between the two.
 
 ```json
 [
@@ -347,6 +362,16 @@ Returns the authenticated user's bookings.
         "sessionName":       "Jeu Libre",
         "date":              "2026-03-28T16:00:00.000Z",
         "time":              "17H00",
+        "endTime":           "19H00",
+        "address":           "1 rue Lacretelle",
+        "zipCode":           "75015",
+        "city":              "Paris 15",
+        "coachs": [
+          { "fullName": "Coach Name" }
+        ],
+        "attendees": [
+          { "fullName": "User Name", "deleted": false }
+        ],
         "yesParticipants":   ["<user_id>", "..."],
         "totalQuantityFree": 24
       }
