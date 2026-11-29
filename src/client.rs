@@ -193,7 +193,7 @@ pub struct Booking {
 
 impl Booking {
     /// This booking as a calendar event, or `None` when the session's start
-    /// instant can't be read — without it there is nothing to put on a calendar.
+    /// instant can't be read: without it there is nothing to put on a calendar.
     ///
     /// `label` is the account the booking belongs to. It is only passed when one
     /// file holds several accounts' bookings, where it both prefixes the summary
@@ -344,6 +344,15 @@ impl SessionDetail {
     /// holding a confirmed spot.
     pub fn is_waitlisted(&self, user_id: &str) -> bool {
         self.maybe_participants.iter().any(|id| id == user_id)
+    }
+
+    /// Number of spots still free, or `None` when the session has no known
+    /// capacity. The live API can report more participants than capacity, so the
+    /// count saturates at zero rather than going negative.
+    pub fn free_spots(&self) -> Option<u32> {
+        let booked = u32::try_from(self.yes_participants.len()).unwrap_or(u32::MAX);
+        self.total_capacity
+            .map(|capacity| capacity.saturating_sub(booked))
     }
 
     pub fn display_lines(&self) -> Vec<String> {
@@ -561,7 +570,7 @@ pub enum BookError {
     #[error("slot not open yet: {0}")]
     SlotNotOpen(String),
     /// The endpoint answered 200 but declined the booking (e.g. the member has
-    /// reached their reservation limit — `status: "noCredits"`). Retrying will
+    /// reached their reservation limit: `status: "noCredits"`). Retrying will
     /// not help, so this is distinct from `SlotNotOpen`.
     #[error("booking rejected ({status}): {message}")]
     Rejected { status: String, message: String },
@@ -662,7 +671,7 @@ pub fn parse_when(s: &str) -> Result<DateTime<Local>> {
             return Ok(candidate);
         }
 
-        // Time already passed today — schedule for tomorrow
+        // Time already passed today: schedule for tomorrow
         let tomorrow = now
             .date_naive()
             .succ_opt()
@@ -978,7 +987,7 @@ impl MonClubClient {
             // The captured success shape is a bare booking record, which says
             // nothing about whether the spot is confirmed, so re-read the
             // session: a full one parks the member in `maybeParticipants`
-            // instead of `yesParticipants`. Best-effort — if the check itself
+            // instead of `yesParticipants`. Best-effort: if the check itself
             // fails, the booking stands as reported rather than being lost.
             Ok(_) => match (user_id, self.get_session(&session.id)) {
                 (Some(user_id), Ok(detail)) if detail.is_waitlisted(user_id) => {
@@ -2024,5 +2033,31 @@ mod tests {
             session: vec![],
         };
         assert_eq!(booking.to_string(), "s1 | ? | ? | ?");
+    }
+
+    fn detail(capacity: Option<u32>, booked: usize) -> SessionDetail {
+        serde_json::from_value(json!({
+            "_id": "s1",
+            "totalQuantityFree": capacity,
+            "yesParticipants": vec!["x"; booked],
+        }))
+        .expect("valid session detail")
+    }
+
+    #[test]
+    fn counts_free_spots() {
+        assert_eq!(detail(Some(24), 20).free_spots(), Some(4));
+        assert_eq!(detail(Some(24), 24).free_spots(), Some(0));
+    }
+
+    #[test]
+    fn saturates_free_spots_when_overbooked() {
+        // The live API can list more participants than capacity.
+        assert_eq!(detail(Some(24), 30).free_spots(), Some(0));
+    }
+
+    #[test]
+    fn has_no_free_spot_count_without_capacity() {
+        assert_eq!(detail(None, 3).free_spots(), None);
     }
 }

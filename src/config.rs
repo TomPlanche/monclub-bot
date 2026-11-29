@@ -123,7 +123,8 @@ pub struct Config {
     pub booking_window_hours: i64,
     /// How often (seconds) `/watchbook` re-attempts a booking once the window is
     /// open but the session is full, waiting for someone to unbook. Much slower
-    /// than `retry_interval`, since this watch can run for days.
+    /// than `retry_interval`, since this watch can run for days. `/notifyspot`
+    /// uses the same interval to check the free capacity of a full session.
     pub watch_poll_interval: u64,
     /// Extra bookable accounts loaded from `users.json`, keyed to Discord users.
     /// These take precedence over the primary account when they share a Discord

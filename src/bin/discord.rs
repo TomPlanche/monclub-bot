@@ -223,7 +223,7 @@ async fn retry_book(
 /// amount of waiting will make it succeed.
 ///
 /// The endpoint answers 200 with a `status` for several distinct situations,
-/// and a *full* session is one of them — that one clears as soon as somebody
+/// and a *full* session is one of them: that one clears as soon as somebody
 /// unbooks, which is exactly what `/watchbook` waits for. Only statuses known to
 /// be about the member rather than the session are treated as permanent, so an
 /// unrecognised status is retried rather than silently abandoning the watch.
@@ -247,7 +247,7 @@ const MAX_CONSECUTIVE_ERRORS: u32 = 5;
 /// watch runs unattended for days, with no reply slot to fall back on.
 async fn post_watch_update(http: &serenity::Http, channel_id: serenity::ChannelId, msg: String) {
     if let Err(e) = channel_id.say(http, msg).await {
-        tracing::warn!("Failed to post watchbook message: {e}");
+        tracing::warn!("Failed to post watch message: {e}");
     }
 }
 
@@ -265,7 +265,7 @@ struct WatchBook {
     label: String,
     /// How long until the booking window opens; zero when it already has.
     wait: Duration,
-    /// Give up at this instant — the session's start, after which booking is moot.
+    /// Give up at this instant: the session's start, after which booking is moot.
     until: DateTime<Local>,
 }
 
@@ -354,7 +354,7 @@ async fn watch_and_book(w: WatchBook) {
                 ));
                 poll
             }
-            // Declined for some other reason — quite possibly another way of
+            // Declined for some other reason, quite possibly another way of
             // saying "full", which clears when somebody unbooks. Keep watching,
             // and surface the real status so an unexpected one is visible rather
             // than silent.
@@ -516,11 +516,89 @@ async fn alert_when_bookable(
     tokio::time::sleep(wait).await;
 
     let msg = format!(
-        "<@{user_id}> `{label}` (`{session_id}`) is now bookable \u{2014} the booking window just \
+        "<@{user_id}> `{label}` (`{session_id}`) is now bookable: the booking window just \
          opened. Book it in the app.",
     );
     if let Err(e) = channel_id.say(&http, msg).await {
         tracing::warn!("Failed to post booking-window alert: {e}");
+    }
+}
+
+/// One `/notifyspot` alert: watch a full session until a spot frees up.
+struct SpotAlert {
+    http: Arc<serenity::Http>,
+    channel_id: serenity::ChannelId,
+    /// Who to ping when a spot frees up.
+    user_id: serenity::UserId,
+    config: Config,
+    session_id: String,
+    /// The session's display name, for readable messages.
+    label: String,
+    /// Give up at this instant: the session's start, after which a spot is moot.
+    until: DateTime<Local>,
+}
+
+/// Poll a full session every `watch_poll_interval` seconds and ping once when it
+/// has a free spot. Alert only: unlike `/watchbook`, nothing is booked, so the
+/// spot goes to whoever books it first.
+///
+/// Reads the session's free capacity instead of attempting a booking, since an
+/// attempt on a full session would put the member on its waiting list.
+async fn alert_when_spot_frees(a: SpotAlert) {
+    let SpotAlert {
+        http,
+        channel_id,
+        user_id,
+        config,
+        session_id,
+        label,
+        until,
+    } = a;
+
+    let poll = Duration::from_secs(config.watch_poll_interval.max(1));
+    let ping = mention_prefix(Some(user_id));
+    let mut consecutive_errors = 0_u32;
+
+    loop {
+        if Local::now() >= until {
+            let msg = format!(
+                "{ping}Stopped watching `{label}`: the session started and no spot freed up."
+            );
+            post_watch_update(&http, channel_id, msg).await;
+            return;
+        }
+
+        let sid = session_id.clone();
+        match with_client(config.clone(), move |c| c.get_session(&sid)).await {
+            Ok(detail) => {
+                consecutive_errors = 0;
+                if let Some(free) = detail.free_spots()
+                    && free > 0
+                {
+                    let msg = format!(
+                        "{ping}A spot just freed up in `{label}` (`{session_id}`): {free} free \
+                         now. Book it with `/book` or in the app before somebody else does."
+                    );
+                    post_watch_update(&http, channel_id, msg).await;
+                    return;
+                }
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                tracing::warn!("notifyspot poll failed for `{session_id}`: {e}");
+            }
+        }
+
+        if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            let msg = format!(
+                "{ping}Gave up watching `{label}` after {MAX_CONSECUTIVE_ERRORS} consecutive \
+                 errors."
+            );
+            post_watch_update(&http, channel_id, msg).await;
+            return;
+        }
+
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -654,7 +732,7 @@ async fn booking(
     // Value format: "booking_id:session_id"
     let (_booking_id, session_id) = booking
         .split_once(':')
-        .ok_or("Invalid booking value — use the autocomplete dropdown")?;
+        .ok_or("Invalid booking value. Use the autocomplete dropdown")?;
 
     let sid = session_id.to_string();
     let config = ctx.data().config.clone();
@@ -761,7 +839,7 @@ async fn list(
 /// Book `session_id` for a group of accounts atomically: if any account fails,
 /// the bookings that already succeeded are cancelled (rolled back), so the group
 /// is all-or-nothing. Used when booking for more than one person (e.g.
-/// `@everyone`). No background retry here — a slot that isn't open yet counts as
+/// `@everyone`). No background retry here: a slot that isn't open yet counts as
 /// a failure for the group (use `/prebook` to schedule instead).
 async fn book_group_atomic(
     ctx: &Context<'_>,
@@ -824,7 +902,7 @@ async fn book_group_atomic(
     }
     if !rollback_errors.is_empty() {
         lines.push(format!(
-            "WARNING: rollback failed for: {} — please cancel manually.",
+            "WARNING: rollback failed for: {}. Please cancel manually.",
             rollback_errors.join(", ")
         ));
     }
@@ -1008,7 +1086,7 @@ async fn cancel(
     // rather than reusing the caller's booking id.
     let (_booking_id, session_id) = booking
         .split_once(':')
-        .ok_or("Invalid booking value — use the autocomplete dropdown")?;
+        .ok_or("Invalid booking value. Use the autocomplete dropdown")?;
     let session_id = session_id.to_string();
 
     let targets = match resolve_targets(&ctx, users.as_deref()) {
@@ -1238,7 +1316,7 @@ async fn notify(
     // Already inside the window (or the session is in the past): nothing to wait for.
     let Ok(wait) = (open_at - now).to_std() else {
         ctx.say(format!(
-            "`{label}` is already bookable \u{2014} you can book it in the app now."
+            "`{label}` is already bookable: you can book it in the app now."
         ))
         .await?;
         return Ok(());
@@ -1263,13 +1341,87 @@ async fn notify(
     Ok(())
 }
 
+/// Get pinged here when a spot frees up in a full session (alert only)
+///
+/// Checks the session every `WATCH_POLL_INTERVAL` seconds until it starts and
+/// pings once when somebody unbooks. It does not book: use `/watchbook` to take
+/// the spot automatically.
+#[poise::command(slash_command)]
+async fn notifyspot(
+    ctx: Context<'_>,
+    #[description = "Full session to watch"]
+    #[autocomplete = "autocomplete_session"]
+    session_id: String,
+) -> Result<(), Error> {
+    ensure_owner!(ctx);
+
+    ctx.defer().await?;
+
+    let config = ctx.data().config.clone();
+    let sid = session_id.clone();
+    let detail = with_client(config, move |c| c.get_session(&sid)).await?;
+
+    let label = detail.name.clone().unwrap_or_else(|| session_id.clone());
+
+    let Some(start) = detail.date.as_deref().and_then(parse_session_start) else {
+        ctx.say(format!(
+            "Couldn't read the start time for `{label}`, so I can't tell when to stop watching."
+        ))
+        .await?;
+        return Ok(());
+    };
+
+    if start <= Local::now() {
+        ctx.say(format!("`{label}` has already started.")).await?;
+        return Ok(());
+    }
+
+    match detail.free_spots() {
+        None => {
+            ctx.say(format!(
+                "Couldn't read the capacity of `{label}`, so I can't tell when a spot frees up."
+            ))
+            .await?;
+            return Ok(());
+        }
+        Some(free) if free > 0 => {
+            ctx.say(format!(
+                "`{label}` is not full: it has {free} free spot(s), so there is nothing to wait \
+                 for. Use `/notify` instead if its booking window is not open yet."
+            ))
+            .await?;
+            return Ok(());
+        }
+        Some(_) => {}
+    }
+
+    let poll = ctx.data().config.watch_poll_interval;
+    ctx.say(format!(
+        "Watching `{label}`. It is full now. I'll check every {poll}s until it starts and ping you \
+         here when a spot frees up. I won't book it for you: use `/watchbook` for that."
+    ))
+    .await?;
+
+    tokio::spawn(alert_when_spot_frees(SpotAlert {
+        http: ctx.serenity_context().http.clone(),
+        channel_id: ctx.channel_id(),
+        user_id: ctx.author().id,
+        config: ctx.data().config.clone(),
+        session_id,
+        label,
+        until: start,
+    }));
+
+    Ok(())
+}
+
 /// Watch a session and book it as soon as it can be booked
 ///
 /// `/notify` + `/book`: waits for the booking window to open **and** for a spot
 /// to be free, then books and pings here with the outcome. A session that is
 /// already open but full is retried every `WATCH_POLL_INTERVAL` seconds until it
 /// starts, so a cancellation by someone else is claimed automatically. Unlike
-/// `/book` for several people this is not atomic — each account is watched
+/// `/book` for several people this is not atomic: each account is watched
 /// independently, so one failure doesn't roll the others back. Pending watches
 /// are lost if the bot restarts (same limitation as `/prebook`).
 #[poise::command(slash_command)]
@@ -1327,7 +1479,7 @@ async fn watchbook(
     if wait.is_zero() {
         ctx.say(format!(
             "Watching `{label}` for {labels}. It's already in its booking window, so I'm trying \
-             now and then every {poll}s until it starts \u{2014} if it's full, I'll grab a spot as \
+             now and then every {poll}s until it starts. If it's full, I'll grab a spot as \
              soon as one frees up."
         ))
         .await?;
@@ -1368,7 +1520,7 @@ async fn main() {
     // Load .env before logging so RUST_LOG set there is picked up.
     dotenvy::dotenv().ok();
 
-    // Keep the guard alive for the entire process — dropping it flushes the log writer.
+    // Keep the guard alive for the entire process: dropping it flushes the log writer.
     let _guard = logging::init("monclub-discord", true);
 
     let config = Config::from_env();
@@ -1393,6 +1545,7 @@ async fn main() {
                 booking(),
                 compare(),
                 notify(),
+                notifyspot(),
                 watchbook(),
                 export(),
             ],

@@ -76,13 +76,13 @@ cp .env.example .env
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `DISCORD_TOKEN` | yes | Bot token from the [Discord Developer Portal](https://discord.com/developers/applications) |
-| `DISCORD_OWNER_ID` | no | Your Discord user ID. When set, only that user can trigger commands, and it links the owner to the primary `EMAIL`/`PASSWORD` account (unless overridden by a `users.json` entry — see below). |
+| `DISCORD_OWNER_ID` | no | Your Discord user ID. When set, only that user can trigger commands, and it links the owner to the primary `EMAIL`/`PASSWORD` account (unless overridden by a `users.json` entry, see below). |
 | `BOOKING_WINDOW_HOURS` | no | Hours before a session's start that its booking window opens. Used by `/notify` and `/watchbook` to work out when a not-yet-bookable session becomes bookable. Defaults to `144` (6 days). |
-| `WATCH_POLL_INTERVAL` | no | Seconds between `/watchbook` retries once the booking window is open but the session is full, i.e. how often it checks whether somebody has unbooked. Deliberately much slower than `RETRY_INTERVAL`, since this watch can run for days. Defaults to `60`. |
+| `WATCH_POLL_INTERVAL` | no | Seconds between `/watchbook` retries once the booking window is open but the session is full, i.e. how often it checks whether somebody has unbooked. `/notifyspot` uses the same interval to check the free capacity of a full session. Deliberately much slower than `RETRY_INTERVAL`, since this watch can run for days. Defaults to `60`. |
 
 #### Multi-user (`users.json`)
 
-Extra bookable accounts, so booking/cancelling can act for several people at once, are configured in a `users.json` file in the working directory (next to `.env`) — **not** in the environment. The file is optional; without it, only the primary account is bookable. It contains credentials, so it is gitignored. Copy `users.json.example` to get started.
+Extra bookable accounts, so booking/cancelling can act for several people at once, are configured in a `users.json` file in the working directory (next to `.env`), **not** in the environment. The file is optional; without it, only the primary account is bookable. It contains credentials, so it is gitignored. Copy `users.json.example` to get started.
 
 It is a JSON array; each entry has its own `email`/`password`/`label` and the `discord_id` it maps to. `custom_id` is optional and defaults to `CUSTOM_ID`. An entry **takes precedence over `EMAIL`/`PASSWORD`** when it reuses the owner's `discord_id` (or the label `me`), letting you override the primary account without editing it.
 
@@ -94,8 +94,8 @@ It is a JSON array; each entry has its own `email`/`password`/`label` and the `d
 
 Both interfaces use this file:
 
-- **CLI** — `book`, `prebook`, `export`, and `manage` (the cancel action) take a `--for <labels>` flag with comma-separated `label`s (e.g. `--for me,tom`). Without the flag, they prompt you to multi-select accounts **only when `users.json` has entries**; a single-account setup keeps its current, promptless behaviour. Each person is booked/cancelled under their own account, with a per-account outcome.
-- **Discord** — accounts are keyed by `discord_id`; `/book` and `/cancel` take a `users` argument (mentions, raw ids, or labels). See the command table below.
+- **CLI**: `book`, `prebook`, `export`, and `manage` (the cancel action) take a `--for <labels>` flag with comma-separated `label`s (e.g. `--for me,tom`). Without the flag, they prompt you to multi-select accounts **only when `users.json` has entries**; a single-account setup keeps its current, promptless behaviour. Each person is booked/cancelled under their own account, with a per-account outcome.
+- **Discord**: accounts are keyed by `discord_id`; `/book` and `/cancel` take a `users` argument (mentions, raw ids, or labels). See the command table below.
 
 ### Logging
 
@@ -134,8 +134,8 @@ All session and booking pickers display four columns: name, date, time, and curr
 1. Fetches the user's upcoming bookings
 2. Presents a selection prompt
 3. Asks what to do with the selected booking:
-   - **View info** — fetches and displays full session detail (location, capacity, coaches, participants list, etc.)
-   - **Cancel reservation** — chooses who to cancel for (`--for` or prompt), asks for confirmation, then cancels each account's own booking for that session
+   - **View info**: fetches and displays full session detail (location, capacity, coaches, participants list, etc.)
+   - **Cancel reservation**: chooses who to cancel for (`--for` or prompt), asks for confirmation, then cancels each account's own booking for that session
 
 **See previous sessions**
 1. Fetches the user's past bookings, sorted most recent first
@@ -180,14 +180,15 @@ Slash commands are registered globally on first startup (may take up to an hour 
 | Command | Description |
 |---------|-------------|
 | `/list [limit]` | List available sessions sorted by date, each with its ID. Optional `limit` restricts to the first N results. Long lists are split across multiple messages automatically. |
-| `/book <session> [users]` | Book a session. The `session` argument has autocomplete — type to filter, or paste an ID from `/list`. `users` books for other linked people at once — space-separated mentions (`@tom @nils`), raw Discord ids, or `users.json` labels, or `@everyone` (also `everyone`/`all`) for every configured account; omit it to book only for yourself. **Single target:** if the slot returns 409 (not open yet), a background task retries and posts a follow-up when confirmed or the deadline is hit. If the session is full, the API accepts the request but only queues you on its waiting list with no spot held; that is reported as such rather than as a booking, with a pointer to `/watchbook`. **Multiple targets:** the group is booked **atomically** — if any account fails (no credits, error, or slot not open), the bookings that already succeeded are cancelled (rolled back) so nobody is left half-booked. Use `/prebook` to schedule a group for when the slot opens. |
+| `/book <session> [users]` | Book a session. The `session` argument has autocomplete: type to filter, or paste an ID from `/list`. `users` books for other linked people at once: space-separated mentions (`@tom @nils`), raw Discord ids, or `users.json` labels, or `@everyone` (also `everyone`/`all`) for every configured account; omit it to book only for yourself. **Single target:** if the slot returns 409 (not open yet), a background task retries and posts a follow-up when confirmed or the deadline is hit. If the session is full, the API accepts the request but only queues you on its waiting list with no spot held; that is reported as such rather than as a booking, with a pointer to `/watchbook`. **Multiple targets:** the group is booked **atomically**: if any account fails (no credits, error, or slot not open), the bookings that already succeeded are cancelled (rolled back) so nobody is left half-booked. Use `/prebook` to schedule a group for when the slot opens. |
 | `/booking <booking>` | Show full detail for one of your bookings: session name, date/time, location, participant count, coaches, description, and numbered participants list. The `booking` argument has autocomplete. |
 | `/cancel <booking> [users]` | Cancel an upcoming booking. The `booking` argument has autocomplete. `users` cancels for other linked people at once (same syntax as `/book`); each person's own booking for that session is looked up and cancelled. |
 | `/prebook <session> <when> [users]` | Schedule a booking to fire at a given time (`HH:MM` or `YYYY-MM-DD HH:MM`), optionally for other linked people. |
 | `/bookings` | List your upcoming bookings. |
 | `/export [users]` | Export upcoming bookings as an iCalendar file, replied as a `monclub-sessions.ics` attachment you can import into Apple Calendar, Google Calendar, or Outlook. Each event carries the session name, start and end, and venue address, with the booked/total count, coaches, and participants list in its notes. `users` exports for other linked people at once (same syntax as `/book`); their events are merged into the single file, each summary prefixed with the account it belongs to. |
-| `/notify <session>` | Get pinged in the channel when a session that isn't bookable yet crosses its booking window (`session start − BOOKING_WINDOW_HOURS`, default 144h). The `session` argument has autocomplete. Alert only — it does not book; you book it yourself in the app. If the session is already bookable it says so immediately. Like `/prebook`, the pending alert is in-memory and lost if the bot restarts. |
-| `/watchbook <session> [users]` | `/notify` + `/book`: watch a session and book it the moment it can actually be booked, then post the outcome in the channel with a ping. `users` books for other linked people at once (same syntax as `/book`). It waits through **both** reasons a session can't be booked yet: (1) the booking window not being open (`session start − BOOKING_WINDOW_HOURS`), retried every `RETRY_INTERVAL` seconds for `RETRY_DURATION` once the window opens, since the API can still answer 409 right at the boundary; and (2) the session being **full**, retried every `WATCH_POLL_INTERVAL` seconds (default 60) until the session starts, so a spot freed by somebody unbooking is claimed automatically. It books by attempting the booking rather than by reading free capacity, so it claims the spot in the same request that detects it. A full session accepts the request but only adds you to its waiting list (`maybeParticipants`) instead of confirming a spot; that is detected and treated as "not booked", so the watch continues rather than falsely reporting success. Rejections that waiting can't fix (`noCredits`, `noMembership`) stop the watch immediately; any other status is treated as "still full" and reported once so an unexpected one stays visible. Unlike `/book` with several targets, this is **not atomic** — each account is watched independently and a failure for one does not roll back the others. Like `/prebook`, the pending watch is in-memory and lost if the bot restarts. |
+| `/notify <session>` | Get pinged in the channel when a session that isn't bookable yet crosses its booking window (`session start − BOOKING_WINDOW_HOURS`, default 144h). The `session` argument has autocomplete. Alert only: it does not book; you book it yourself in the app. If the session is already bookable it says so immediately. Like `/prebook`, the pending alert is in-memory and lost if the bot restarts. |
+| `/notifyspot <session>` | Get pinged in the channel when a spot frees up in a **full** session, for example when somebody unbooks. The `session` argument has autocomplete. The bot reads the session's free capacity every `WATCH_POLL_INTERVAL` seconds (default 60) until the session starts, and pings once when at least 1 spot is free. Alert only: it does not book, so the spot goes to whoever books first. Use `/watchbook` to take the spot automatically. If the session is not full, or its capacity is unknown, it says so immediately and does not watch. Like `/prebook`, the pending alert is in-memory and lost if the bot restarts. |
+| `/watchbook <session> [users]` | `/notify` + `/book`: watch a session and book it the moment it can actually be booked, then post the outcome in the channel with a ping. `users` books for other linked people at once (same syntax as `/book`). It waits through **both** reasons a session can't be booked yet: (1) the booking window not being open (`session start − BOOKING_WINDOW_HOURS`), retried every `RETRY_INTERVAL` seconds for `RETRY_DURATION` once the window opens, since the API can still answer 409 right at the boundary; and (2) the session being **full**, retried every `WATCH_POLL_INTERVAL` seconds (default 60) until the session starts, so a spot freed by somebody unbooking is claimed automatically. It books by attempting the booking rather than by reading free capacity, so it claims the spot in the same request that detects it. A full session accepts the request but only adds you to its waiting list (`maybeParticipants`) instead of confirming a spot; that is detected and treated as "not booked", so the watch continues rather than falsely reporting success. Rejections that waiting can't fix (`noCredits`, `noMembership`) stop the watch immediately; any other status is treated as "still full" and reported once so an unexpected one stays visible. Unlike `/book` with several targets, this is **not atomic**: each account is watched independently and a failure for one does not roll back the others. Like `/prebook`, the pending watch is in-memory and lost if the bot restarts. |
 
 #### Running as a service (systemd example)
 
@@ -230,7 +231,7 @@ authorization: <raw JWT token>
 
 ### POST /users/custom/authenticate/email/v2
 
-Email probe — step 1 of the two-step auth flow.
+Email probe: step 1 of the two-step auth flow.
 
 **Query params**
 
@@ -252,7 +253,7 @@ Email probe — step 1 of the two-step auth flow.
 
 ### POST /users/custom/authenticate/v2
 
-Full authentication — step 2. Returns the session token.
+Full authentication: step 2. Returns the session token.
 
 **Request body**
 
@@ -349,7 +350,7 @@ Returns the authenticated user's bookings.
 | `category` | `ondemand` |
 | `temporality` | `fromToday` for upcoming bookings, `beforeToday` for past bookings |
 
-**Response**: a JSON array of booking objects. Session details are nested inside the `session` array. Unlike `/sessions/withuser`, this endpoint does not populate `place` (it is an id or `null`); the venue comes through the flat `address`/`zipCode`/`city` fields. `yesParticipants` always comes back empty here — the real participant list is `attendees`, where cancelled entries are kept with `deleted: true`. The `coachs` list is padded with blank entries. `date` is the start instant in UTC, while `time`/`endTime` are local wall-clock strings — the calendar export takes the start from `date` and the length from the difference between the two.
+**Response**: a JSON array of booking objects. Session details are nested inside the `session` array. Unlike `/sessions/withuser`, this endpoint does not populate `place` (it is an id or `null`); the venue comes through the flat `address`/`zipCode`/`city` fields. `yesParticipants` always comes back empty here: the real participant list is `attendees`, where cancelled entries are kept with `deleted: true`. The `coachs` list is padded with blank entries. `date` is the start instant in UTC, while `time`/`endTime` are local wall-clock strings: the calendar export takes the start from `date` and the length from the difference between the two.
 
 ```json
 [
@@ -459,8 +460,8 @@ Books or cancels a session for the authenticated user. The same endpoint is used
 | Code | Meaning |
 |------|---------|
 | `2xx` | Booking confirmed |
-| `409` | Slot not open yet — bot retries until the deadline |
-| other | Fatal error — bot exits |
+| `409` | Slot not open yet: bot retries until the deadline |
+| other | Fatal error: bot exits |
 
 #### Cancel
 
@@ -486,4 +487,4 @@ Books or cancels a session for the authenticated user. The same endpoint is used
 | Code | Meaning |
 |------|---------|
 | `2xx` | Cancellation confirmed |
-| other | Fatal error — bot exits |
+| other | Fatal error: bot exits |
