@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::Deserialize;
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -14,6 +16,9 @@ fn env_opt<T: std::str::FromStr>(key: &str) -> Option<T> {
 
 /// Path (relative to the working directory) of the optional multi-user file.
 const USERS_FILE: &str = "users.json";
+
+/// Default path (relative to the working directory) of the saved watches file.
+const WATCHES_FILE: &str = "watches.json";
 
 /// One bookable `MonClub` identity: an account the bot can authenticate as and
 /// book/cancel on behalf of. The primary account comes from the top-level
@@ -126,6 +131,10 @@ pub struct Config {
     /// than `retry_interval`, since this watch can run for days. `/notifyspot`
     /// uses the same interval to check the free capacity of a full session.
     pub watch_poll_interval: u64,
+    /// JSON file where the Discord bot saves its pending `/notify`,
+    /// `/notifyspot` and `/watchbook` watches, so it can restart them after a
+    /// restart of the bot.
+    pub watches_file: PathBuf,
     /// Extra bookable accounts loaded from `users.json`, keyed to Discord users.
     /// These take precedence over the primary account when they share a Discord
     /// id or label (see [`Config::accounts`]).
@@ -155,6 +164,7 @@ impl std::fmt::Debug for Config {
             )
             .field("booking_window_hours", &self.booking_window_hours)
             .field("watch_poll_interval", &self.watch_poll_interval)
+            .field("watches_file", &self.watches_file)
             .field("users", &self.users)
             .finish()
     }
@@ -182,6 +192,10 @@ impl Config {
             new_sessions_poll_interval: env_parse("NEW_SESSIONS_POLL_INTERVAL", 60),
             booking_window_hours: env_parse("BOOKING_WINDOW_HOURS", 144),
             watch_poll_interval: env_parse("WATCH_POLL_INTERVAL", 60),
+            watches_file: std::env::var("WATCHES_FILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| PathBuf::from(WATCHES_FILE), PathBuf::from),
             users,
         }
     }
@@ -265,6 +279,7 @@ mod tests {
             new_sessions_poll_interval: 60,
             booking_window_hours: 144,
             watch_poll_interval: 60,
+            watches_file: PathBuf::from(WATCHES_FILE),
             users,
         }
     }

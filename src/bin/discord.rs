@@ -8,12 +8,15 @@ use monclub_bot::client::{
 use monclub_bot::config::{Account, Config, same_identity};
 use monclub_bot::ical::{self, CalendarEvent};
 use monclub_bot::logging;
+use monclub_bot::watches::{Watch, WatchKind, WatchStore};
 use poise::serenity_prelude::{self as serenity, AutocompleteChoice};
 use tracing::info;
 
 struct Data {
     config: Config,
     owner_id: Option<serenity::UserId>,
+    /// Pending `/notify`, `/notifyspot` and `/watchbook` watches, saved to disk.
+    watches: Arc<WatchStore>,
 }
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -502,9 +505,22 @@ fn parse_session_start(date: &str) -> Option<DateTime<Local>> {
         .map(|dt| dt.with_timezone(&Local))
 }
 
+/// Run a saved watch on its own task, and remove its record from `store` when
+/// the task ends, whatever the outcome. A record whose task never ends (the bot
+/// stops first) stays in the file and is started again at the next startup.
+fn spawn_tracked<F>(store: Arc<WatchStore>, watch_id: u64, task: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        task.await;
+        store.remove(watch_id);
+    });
+}
+
 /// Wait until `wait` elapses, then ping `user_id` in `channel_id` to say the
-/// session is now bookable. Spawned by `/notify`; if the bot restarts before the
-/// window opens, the pending alert is lost (same limitation as `/prebook`).
+/// session is now bookable. Spawned by `/notify`, and again at startup for a
+/// saved `/notify` watch.
 async fn alert_when_bookable(
     http: Arc<serenity::Http>,
     channel_id: serenity::ChannelId,
@@ -1309,7 +1325,11 @@ async fn notify(
             return Ok(());
         }
     };
-    let SessionWindow { label, open_at, .. } = window;
+    let SessionWindow {
+        label,
+        start,
+        open_at,
+    } = window;
 
     let now = Local::now();
 
@@ -1329,14 +1349,31 @@ async fn notify(
     ))
     .await?;
 
-    tokio::spawn(alert_when_bookable(
-        ctx.serenity_context().http.clone(),
-        ctx.channel_id(),
-        ctx.author().id,
-        session_id,
-        label,
-        wait,
-    ));
+    let store = ctx.data().watches.clone();
+    let watch_id = store.add(Watch {
+        id: 0,
+        kind: WatchKind::Notify {
+            open_at: open_at.to_utc(),
+        },
+        channel_id: ctx.channel_id().get(),
+        user_id: ctx.author().id.get(),
+        session_id: session_id.clone(),
+        label: label.clone(),
+        start: start.to_utc(),
+    });
+
+    spawn_tracked(
+        store,
+        watch_id,
+        alert_when_bookable(
+            ctx.serenity_context().http.clone(),
+            ctx.channel_id(),
+            ctx.author().id,
+            session_id,
+            label,
+            wait,
+        ),
+    );
 
     Ok(())
 }
@@ -1402,15 +1439,30 @@ async fn notifyspot(
     ))
     .await?;
 
-    tokio::spawn(alert_when_spot_frees(SpotAlert {
-        http: ctx.serenity_context().http.clone(),
-        channel_id: ctx.channel_id(),
-        user_id: ctx.author().id,
-        config: ctx.data().config.clone(),
-        session_id,
-        label,
-        until: start,
-    }));
+    let store = ctx.data().watches.clone();
+    let watch_id = store.add(Watch {
+        id: 0,
+        kind: WatchKind::NotifySpot,
+        channel_id: ctx.channel_id().get(),
+        user_id: ctx.author().id.get(),
+        session_id: session_id.clone(),
+        label: label.clone(),
+        start: start.to_utc(),
+    });
+
+    spawn_tracked(
+        store,
+        watch_id,
+        alert_when_spot_frees(SpotAlert {
+            http: ctx.serenity_context().http.clone(),
+            channel_id: ctx.channel_id(),
+            user_id: ctx.author().id,
+            config: ctx.data().config.clone(),
+            session_id,
+            label,
+            until: start,
+        }),
+    );
 
     Ok(())
 }
@@ -1423,7 +1475,7 @@ async fn notifyspot(
 /// starts, so a cancellation by someone else is claimed automatically. Unlike
 /// `/book` for several people this is not atomic: each account is watched
 /// independently, so one failure doesn't roll the others back. Pending watches
-/// are lost if the bot restarts (same limitation as `/prebook`).
+/// are saved to `WATCHES_FILE` and started again when the bot restarts.
 #[poise::command(slash_command)]
 async fn watchbook(
     ctx: Context<'_>,
@@ -1494,21 +1546,129 @@ async fn watchbook(
         .await?;
     }
 
+    let store = ctx.data().watches.clone();
+
     for account in targets {
-        tokio::spawn(watch_and_book(WatchBook {
-            http: ctx.serenity_context().http.clone(),
-            channel_id: ctx.channel_id(),
-            mention: ctx.author().id,
-            config: ctx.data().config.clone(),
-            account,
+        let watch_id = store.add(Watch {
+            id: 0,
+            kind: WatchKind::WatchBook {
+                account: account.label.clone(),
+                open_at: open_at.to_utc(),
+            },
+            channel_id: ctx.channel_id().get(),
+            user_id: ctx.author().id.get(),
             session_id: session_id.clone(),
             label: label.clone(),
-            wait,
-            until: start,
-        }));
+            start: start.to_utc(),
+        });
+
+        spawn_tracked(
+            store.clone(),
+            watch_id,
+            watch_and_book(WatchBook {
+                http: ctx.serenity_context().http.clone(),
+                channel_id: ctx.channel_id(),
+                mention: ctx.author().id,
+                config: ctx.data().config.clone(),
+                account,
+                session_id: session_id.clone(),
+                label: label.clone(),
+                wait,
+                until: start,
+            }),
+        );
     }
 
     Ok(())
+}
+
+/// Start again every watch saved in `store` by an earlier run of the bot.
+///
+/// A watch whose session already started is dropped. A `/notify` watch whose
+/// window opened while the bot was down pings at once. A `/watchbook` watch
+/// whose account label is no longer in the config is dropped, with a message in
+/// its channel.
+async fn restore_watches(http: Arc<serenity::Http>, config: &Config, store: &Arc<WatchStore>) {
+    let saved = store.watches();
+    let now = Local::now();
+    let mut restored = 0_usize;
+
+    for w in saved {
+        let start = w.start.with_timezone(&Local);
+        if start <= now {
+            info!(session = %w.session_id, "Dropping saved watch: the session started");
+            store.remove(w.id);
+            continue;
+        }
+
+        let channel_id = serenity::ChannelId::new(w.channel_id);
+        let user_id = serenity::UserId::new(w.user_id);
+        let wait_until = |open_at: DateTime<Utc>| {
+            (open_at.with_timezone(&Local) - now)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+        };
+
+        match w.kind {
+            WatchKind::Notify { open_at } => spawn_tracked(
+                store.clone(),
+                w.id,
+                alert_when_bookable(
+                    http.clone(),
+                    channel_id,
+                    user_id,
+                    w.session_id,
+                    w.label,
+                    wait_until(open_at),
+                ),
+            ),
+            WatchKind::NotifySpot => spawn_tracked(
+                store.clone(),
+                w.id,
+                alert_when_spot_frees(SpotAlert {
+                    http: http.clone(),
+                    channel_id,
+                    user_id,
+                    config: config.clone(),
+                    session_id: w.session_id,
+                    label: w.label,
+                    until: start,
+                }),
+            ),
+            WatchKind::WatchBook { account, open_at } => {
+                let Some(found) = config.account_for_label(&account) else {
+                    let msg = format!(
+                        "<@{user_id}> Stopped watching `{}` after a restart: no linked account \
+                         is labelled `{account}` any more.",
+                        w.label
+                    );
+                    post_watch_update(&http, channel_id, msg).await;
+                    store.remove(w.id);
+                    continue;
+                };
+
+                spawn_tracked(
+                    store.clone(),
+                    w.id,
+                    watch_and_book(WatchBook {
+                        http: http.clone(),
+                        channel_id,
+                        mention: user_id,
+                        config: config.clone(),
+                        account: found,
+                        session_id: w.session_id,
+                        label: w.label,
+                        wait: wait_until(open_at),
+                        until: start,
+                    }),
+                );
+            }
+        }
+
+        restored += 1;
+    }
+
+    info!(restored, "Restored saved watches");
 }
 
 // ---------------------------------------------------------------------------
@@ -1531,6 +1691,11 @@ async fn main() {
         .expect("DISCORD_TOKEN must be set to run the Discord bot");
 
     let owner_id = config.discord_owner_id.map(serenity::UserId::new);
+
+    // Fail fast on an unreadable file rather than overwrite the watches it holds.
+    let watches = Arc::new(
+        WatchStore::open(&config.watches_file).expect("Failed to load the saved watches file"),
+    );
 
     let intents = serenity::GatewayIntents::non_privileged();
 
@@ -1571,7 +1736,13 @@ async fn main() {
                     ));
                 }
 
-                Ok(Data { config, owner_id })
+                restore_watches(ctx.http.clone(), &config, &watches).await;
+
+                Ok(Data {
+                    config,
+                    owner_id,
+                    watches,
+                })
             })
         })
         .build();

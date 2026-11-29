@@ -1662,6 +1662,7 @@ mod tests {
             new_sessions_poll_interval: 60,
             booking_window_hours: 144,
             watch_poll_interval: 60,
+            watches_file: std::path::PathBuf::from("watches.json"),
             users,
         };
         MonClubClient::new(config)

@@ -2,3 +2,6 @@
 
 # Multi-user config: contains MonClub credentials, keep it out of git.
 /users.json
+
+# Discord bot pending watches, restored on restart.
+/watches.json
